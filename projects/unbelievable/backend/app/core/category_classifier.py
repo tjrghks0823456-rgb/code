@@ -102,6 +102,7 @@ def classify_session_advanced(events, session_text) -> dict:
     topic_categories = []
     category_ids = []
     channel_names = []
+    channel_topics = []
     titles = []
     
     for ev in events:
@@ -125,6 +126,9 @@ def classify_session_advanced(events, session_text) -> dict:
             channel = ev.get("channel_name") or ev.get("author_id")
             if channel:
                 channel_names.append(channel)
+            ch_topic = ev.get("channel_topic") or (ev.get("raw_item") or {}).get("channel_topic")
+            if ch_topic:
+                channel_topics.append(str(ch_topic))
             title = ev.get("title") or ev.get("text_base")
             if title:
                 titles.append(title)
@@ -140,6 +144,13 @@ def classify_session_advanced(events, session_text) -> dict:
     
     def add_score(cat_name, amount):
         candidates[cat_name] = candidates.get(cat_name, 0.0) + amount
+
+    # Step 0: Resolved channel_topic from 3-stage cache / LLM classifier
+    from app.core.channel_auto_classifier import CANONICAL_TO_EMOJI_CAT
+    for ct in channel_topics:
+        mapped = CANONICAL_TO_EMOJI_CAT.get(ct)
+        if mapped:
+            add_score(mapped, 2.5 if ct != "일상·기타" else 0.4)
 
     # Step 1: YouTube categoryId
     for cid in category_ids:

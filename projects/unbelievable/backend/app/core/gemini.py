@@ -73,6 +73,55 @@ class GeminiClient:
             logger.error(f"Failed to call Gemini API: {e}")
             return self._generate_mock_plan(risk_score, axis_scores, mbti_type, dominant_topics, shorts_analysis)
 
+    def classify_channels_batch(
+        self,
+        channel_samples: List[Dict[str, Any]],
+        allowed_topics: List[str],
+    ) -> Dict[str, str]:
+        """
+        Classify unknown YouTube channels into one of `allowed_topics` in a single JSON batch call.
+        Returns {channel_name: topic}. Returns {} when running in mock mode or on error.
+        """
+        if self.is_mock or not channel_samples or not allowed_topics:
+            return {}
+
+        allowed_set = set(allowed_topics)
+        try:
+            import google.generativeai as genai
+            genai.configure(api_key=self.api_key)
+            model = genai.GenerativeModel(self._model_name())
+
+            prompt = (
+                "You are a YouTube channel topic classifier.\n"
+                f"Assign each channel to EXACTLY ONE topic from this allowed list:\n"
+                f"{json.dumps(allowed_topics, ensure_ascii=False)}\n\n"
+                "Rules:\n"
+                "- Return a strict JSON object mapping each exact channel_name string to one allowed topic.\n"
+                "- Do not invent new topic labels.\n"
+                "- Use both channel_name and sample_titles to infer the primary topic.\n"
+                "- If genuinely general vlog/daily/unclear, use '일상·기타'.\n\n"
+                f"Channels:\n{json.dumps(channel_samples, ensure_ascii=False)}"
+            )
+
+            response = model.generate_content(
+                prompt,
+                generation_config={"response_mime_type": "application/json"},
+            )
+            parsed = self._extract_json(response.text)
+            if not isinstance(parsed, dict):
+                return {}
+
+            validated: Dict[str, str] = {}
+            for ch_name, topic in parsed.items():
+                if isinstance(ch_name, str) and isinstance(topic, str):
+                    clean_topic = topic.strip()
+                    if clean_topic in allowed_set:
+                        validated[ch_name.strip()] = clean_topic
+            return validated
+        except Exception as e:
+            logger.warning(f"Gemini batch channel classification failed: {e}")
+            return {}
+
     def enrich_interest_report(
         self,
         search_interest_map: Dict[str, Any],

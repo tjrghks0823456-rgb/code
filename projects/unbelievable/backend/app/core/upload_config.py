@@ -11,8 +11,8 @@ ZIP_LIMITS = {
 }
 
 PARSER_LIMITS = {
-    "max_html_content_cells": 1000,
-    "max_json_history_items": 1000,
+    "max_html_content_cells": 3000,
+    "max_json_history_items": 3000,
     "max_html_links": 3000,
     "max_auxiliary_records": 1000,
     "max_csv_rows": 1000,

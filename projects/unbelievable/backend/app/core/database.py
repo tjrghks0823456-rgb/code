@@ -136,7 +136,7 @@ class DatabaseClient:
             "detox_plan": ["plan_id", "run_id", "user_id", "reverse_queries", "mission_json", "created_at"],
             "mission_log": ["log_id", "plan_id", "mission_item_id", "completed_yn", "completed_at"],
             "audit_log": ["id", "event_type", "target_id", "status_code", "latency_ms", "provider", "error_code", "created_at"],
-            "content_classification_feedback": ["id", "user_id", "event_id", "content_text", "predicted_category_l1", "predicted_category_l2", "corrected_category_l1", "corrected_category_l2", "confidence", "feedback_reason", "created_at"]
+            "content_classification_feedback": ["channel_name", "topic", "source", "updated_at"]
         }
         
         pruned_data = data
@@ -193,5 +193,72 @@ class DatabaseClient:
                 if isinstance(r, dict):
                     r["__storage"] = "MockDB-Fallback"
             return results
+
+    def fetch_channel_topics(self, channel_names: List[str]) -> Dict[str, str]:
+        """Batch-fetch cached channel_name -> topic mappings from content_classification_feedback."""
+        unique_names = sorted({(name or "").strip() for name in (channel_names or []) if (name or "").strip()})
+        if not unique_names:
+            return {}
+
+        if self.is_mock or not self.client:
+            store = getattr(mock_db, "channel_topics", {})
+            return {name: store[name] for name in unique_names if name in store}
+
+        result_map: Dict[str, str] = {}
+        batch_size = 100
+        for i in range(0, len(unique_names), batch_size):
+            batch = unique_names[i:i + batch_size]
+            try:
+                res = (
+                    self.client.table("content_classification_feedback")
+                    .select("channel_name,topic")
+                    .in_("channel_name", batch)
+                    .execute()
+                )
+                for row in (getattr(res, "data", None) or []):
+                    ch = (row.get("channel_name") or "").strip()
+                    tp = (row.get("topic") or "").strip()
+                    if ch and tp:
+                        result_map[ch] = tp
+            except Exception as e:
+                logger.warning(f"Supabase channel topic batch fetch failed: {e}")
+                break
+        return result_map
+
+    def upsert_channel_topics(self, rows: List[Dict[str, Any]]) -> int:
+        """Batch-upsert channel_name -> topic mappings into content_classification_feedback."""
+        clean_rows = []
+        seen = set()
+        for row in rows or []:
+            ch = (row.get("channel_name") or "").strip()
+            tp = (row.get("topic") or "").strip()
+            src = (row.get("source") or "llm_auto").strip()
+            if not ch or not tp or ch in seen:
+                continue
+            seen.add(ch)
+            clean_rows.append({"channel_name": ch, "topic": tp, "source": src})
+
+        if not clean_rows:
+            return 0
+
+        if self.is_mock or not self.client:
+            if not hasattr(mock_db, "channel_topics"):
+                mock_db.channel_topics = {}
+            for r in clean_rows:
+                mock_db.channel_topics[r["channel_name"]] = r["topic"]
+            return len(clean_rows)
+
+        saved = 0
+        batch_size = 100
+        for i in range(0, len(clean_rows), batch_size):
+            batch = clean_rows[i:i + batch_size]
+            try:
+                self.client.table("content_classification_feedback").upsert(
+                    batch, on_conflict="channel_name"
+                ).execute()
+                saved += len(batch)
+            except Exception as e:
+                logger.warning(f"Supabase channel topic batch upsert failed: {e}")
+        return saved
 
 db_client = DatabaseClient()

@@ -24,6 +24,7 @@ from app.core.upload_config import DURATION_LIMITS, PARSER_LIMITS, ZIP_LIMITS
 from app.core.youtube import parse_iso8601_duration, youtube_client
 from app.core.config import settings, DEFAULT_MVP_USER_ID
 from app.core.takeout_parser import parse_single_item
+from app.core.channel_auto_classifier import resolve_and_cache_event_topics
 
 def build_sessions_from_events(events: List[Dict[str, Any]], gap_minutes: int = 30) -> List[List[Dict[str, Any]]]:
     relevant_events = [
@@ -326,8 +327,8 @@ def classify_takeout_file(path: str) -> str:
         return "live_chat"
     if "channels" in lower or "channel" in lower or "채널" in lower:
         return "channel"
-    # The parent folder is often named "YouTube and YouTube Music", so only
-    # classify explicit music-only exports as music noise.
+    # The parent folder is often named "YouTube and YouTube Music" or "YouTube 및 YouTube Music",
+    # so only classify explicit music-only subfolders/exports as music noise.
     music_markers = [
         "music (library and uploads)",
         "music-library",
@@ -335,8 +336,8 @@ def classify_takeout_file(path: str) -> str:
         "music uploads",
         "music-uploads",
         "music_uploads",
-        "youtube music/",
-        "youtube music\\",
+        "/music/",
+        "/음악/",
     ]
     if any(marker in lower for marker in music_markers):
         return "music"
@@ -582,30 +583,63 @@ def parse_youtube_html(html_content: str, file_kind: str) -> List[dict]:
         if search_items or "youtube.com/results?search_query=" in html_content:
             return search_items
 
-    # Fast extraction of bounded cells to prevent BeautifulSoup hanging on huge Takeout files.
-    cells_html = []
-    start_pos = 0
-    for _ in range(PARSER_LIMITS["max_html_content_cells"]):
-        pos = html_content.find('class="content-cell', start_pos)
-        if pos == -1:
-            break
-        div_start = html_content.rfind('<div', 0, pos)
-        if div_start == -1:
-            break
-        div_end = html_content.find('</div>', pos)
-        if div_end == -1:
-            break
-        cells_html.append(html_content[div_start:div_end+6])
-        start_pos = div_end + 6
-
-    tiny_html = "<html><body>" + "".join(cells_html) + "</body></html>"
-
-    soup = BeautifulSoup(tiny_html, "html.parser")
-    cells = soup.find_all(class_="content-cell")
+    max_entries = PARSER_LIMITS["max_html_content_cells"]
     parsed_items = []
 
-    for cell in cells:
+    # Prefer outer-cell grouping so each Takeout activity card (main cell + caption cell)
+    # is parsed as a single event and sibling Google Ads captions are accurately matched.
+    if '<div class="outer-cell' in html_content:
+        outer_blocks = html_content.split('<div class="outer-cell')[1:max_entries + 1]
+        entry_pairs = []
+        for block in outer_blocks:
+            block_soup = BeautifulSoup('<div class="outer-cell' + block, "html.parser")
+            block_cells = block_soup.find_all(class_="content-cell")
+            if not block_cells:
+                continue
+            main_cell = None
+            caption_texts = []
+            for c in block_cells:
+                cls_str = " ".join(c.get("class") or [])
+                if "mdl-typography--caption" in cls_str:
+                    cap_txt = c.get_text(" ", strip=True)
+                    if cap_txt:
+                        caption_texts.append(cap_txt)
+                elif "mdl-typography--text-right" in cls_str:
+                    continue
+                elif main_cell is None:
+                    main_cell = c
+            if main_cell is not None:
+                entry_pairs.append((main_cell, "\n".join(caption_texts)))
+    else:
+        # Fallback for simplified HTML fixtures that only contain content-cell divs
+        cells_html = []
+        start_pos = 0
+        for _ in range(max_entries):
+            pos = html_content.find('class="content-cell', start_pos)
+            if pos == -1:
+                break
+            div_start = html_content.rfind('<div', 0, pos)
+            if div_start == -1:
+                break
+            div_end = html_content.find('</div>', pos)
+            if div_end == -1:
+                break
+            cells_html.append(html_content[div_start:div_end+6])
+            start_pos = div_end + 6
+
+        tiny_html = "<html><body>" + "".join(cells_html) + "</body></html>"
+        soup = BeautifulSoup(tiny_html, "html.parser")
+        entry_pairs = []
+        for c in soup.find_all(class_="content-cell"):
+            cls_str = " ".join(c.get("class") or [])
+            if "mdl-typography--text-right" in cls_str or "mdl-typography--caption" in cls_str:
+                continue
+            entry_pairs.append((c, ""))
+
+    for cell, caption_text in entry_pairs:
         text = cell.get_text()
+        if not text.strip():
+            continue
         title_text = ""
         action_type = "search" if file_kind == "search" else "view"
         video_id = None
@@ -654,9 +688,7 @@ def parse_youtube_html(html_content: str, file_kind: str) -> List[dict]:
 
         lines = [line.strip() for line in cell.stripped_strings if line.strip()]
         timestamp_str = ""
-        if len(lines) >= 3:
-            timestamp_str = lines[-1]
-        elif len(lines) == 2:
+        if len(lines) >= 2:
             timestamp_str = lines[-1]
 
         parsed_time_str = parse_takeout_html_timestamp(timestamp_str) if timestamp_str else None
@@ -671,11 +703,13 @@ def parse_youtube_html(html_content: str, file_kind: str) -> List[dict]:
             "title_url": None if action_type == "search" else (a_tags[0].get("href", "") if len(a_tags) >= 1 else None),
             "channel_name": channel_name,
             "channel_url": channel_url,
+            "details": [{"name": caption_text}] if caption_text else [],
             "time": timestamp_str
         }
         parsed_item["content_format"] = classify_content_format(parsed_item)
         parsed_item["intent_level"] = infer_intent_level(parsed_item)
-        is_ad, ad_reason = is_google_ad_event(parsed_item, raw_text=text)
+        combined_raw_text = f"{text}\n{caption_text}" if caption_text else text
+        is_ad, ad_reason = is_google_ad_event(parsed_item, raw_text=combined_raw_text)
         search_query = html_search_query if action_type == "search" else None
         if action_type == "search" and search_query:
             parsed_item["search_query"] = search_query
@@ -1126,6 +1160,7 @@ async def upload_file(
             "ad_skip_summary": ad_skip_summary,
             "content_format_counts": content_format_counts,
             "duration_source_counts": duration_source_counts,
+            "topic_resolution_summary": topic_resolution_summary,
             "data_quality_flags": data_quality_flags,
         }
         db_client.save_data("raw_file", raw_file_entry)
@@ -1159,6 +1194,7 @@ async def upload_file(
             "content_format_counts": content_format_counts,
             "shorts_analysis": shorts_analysis,
             "duration_source_counts": duration_source_counts,
+            "topic_resolution_summary": topic_resolution_summary,
             "data_quality": {
                 "duration": "estimated"
             },
@@ -1409,6 +1445,9 @@ async def upload_takeout(
                 detail="파싱된 이벤트가 없거나 모든 시청 기록이 생략되었습니다."
             )
 
+        # 4.5. Resolve channel topics via 3-stage pipeline (Supabase cache -> Rules -> Gemini batch + auto-cache)
+        topic_resolution_summary = resolve_and_cache_event_topics(final_events)
+
         # 5. Save normalized events
         for event in final_events:
             db_client.save_data("norm_event", event)
@@ -1438,6 +1477,7 @@ async def upload_takeout(
             "ad_skip_summary": ad_skip_summary,
             "content_format_counts": content_format_counts,
             "duration_source_counts": duration_source_counts,
+            "topic_resolution_summary": topic_resolution_summary,
             "data_quality_flags": data_quality_flags,
         }
         db_client.save_data("raw_file", raw_file_entry)
@@ -1495,6 +1535,7 @@ async def upload_takeout(
             "content_format_counts": content_format_counts,
             "shorts_analysis": shorts_analysis,
             "duration_source_counts": duration_source_counts,
+            "topic_resolution_summary": topic_resolution_summary,
             "data_quality": {
                 "duration": "estimated"
             },
