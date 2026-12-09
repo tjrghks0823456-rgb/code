@@ -834,7 +834,7 @@ function UnbelievableApp() {
                     Takeout ZIP / JSON 올리기
                     <input
                       type="file"
-                      accept=".zip,.json,.csv,application/zip,application/json,text/csv"
+                      accept=".zip,.json,.html,.htm,.csv,application/zip,application/json,text/html,text/csv"
                       onChange={handleTakeoutFile}
                       className="hidden"
                     />
